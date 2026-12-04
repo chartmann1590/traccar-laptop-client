@@ -1,0 +1,9 @@
+# Traccar reporter configuration -- copy to "traccar-client.conf" and edit.
+# Environment variables TRACCAR_URL / TRACCAR_DEVICE_ID override this file.
+#
+# Base URL of your Traccar server (no trailing path). Positions are POSTed
+# to "$TRACCAR_URL/?id=...&lat=...&lon=..." in OsmAnd format.
+TRACCAR_URL=https://traccar.example.com
+#
+# The uniqueId of this device exactly as created in Traccar (Devices > Add).
+TRACCAR_DEVICE_ID=your-device-id

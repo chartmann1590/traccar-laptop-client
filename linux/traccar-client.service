@@ -1,0 +1,15 @@
+[Unit]
+Description=Traccar reporter client (GeoClue2 location)
+After=network-online.target geoclue.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# GeoClue2 authorizes clients through the agent of the desktop user's
+# session, so the reporter must run as that user, not root.
+# Set this to the laptop's desktop user before installing:
+#User=youruser
+ExecStart=/usr/local/bin/traccar-report
+
+[Install]
+WantedBy=multi-user.target

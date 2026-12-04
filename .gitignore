@@ -1,0 +1,3 @@
+# Real per-machine config — never commit (use traccar-client.conf.example)
+traccar-client.conf
+*.log

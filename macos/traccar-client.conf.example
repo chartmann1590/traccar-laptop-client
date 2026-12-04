@@ -1,0 +1,11 @@
+# Traccar macOS client configuration.
+# Copy to traccar-client.conf (same directory as traccar-report.sh)
+# and fill in your own values.
+#
+# TRACCAR_URL: base URL of your Traccar server. OsmAnd-protocol
+# reports are POSTed to this URL (Traccar's web server proxies them
+# to the OsmAnd handler, port 5055, by default).
+# TRACCAR_DEVICE_ID: the uniqueId of this device in Traccar.
+
+TRACCAR_URL=https://traccar.example.com
+TRACCAR_DEVICE_ID=your-device-id

@@ -1,0 +1,3 @@
+# Copy to /etc/traccar-client.conf and fill in your own values.
+TRACCAR_URL=https://traccar.example.com
+TRACCAR_DEVICE_ID=your-device-id

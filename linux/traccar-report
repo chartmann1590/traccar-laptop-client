@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Traccar reporter client for Linux laptops.
+
+Reads config from /etc/traccar-client.conf (KEY=VALUE):
+  TRACCAR_URL=https://traccar.example.com
+  TRACCAR_DEVICE_ID=your-device-id
+
+Gets a real fix from GeoClue2 over the system D-Bus (org.freedesktop.GeoClue2)
+and POSTs it in OsmAnd format to the configured Traccar server.
+
+Notes on correctness:
+- The client must run as the desktop user (see the systemd unit): GeoClue2
+  authorizes clients through the agent registered for that user's session;
+  the same calls from root hang waiting for an agent that never registers.
+- GeoClue2 can return an "ipf fallback" location, which is IP geolocation
+  of the machine's public egress address (wrong by continents when a VPN
+  is in use). Such fixes are REJECTED here: they are logged as evidence
+  and the run exits non-zero. No location is ever fabricated.
+- Raw D-Bus calls are used (with generous timeouts) instead of
+  libgeoclue's synchronous helpers, whose 25-second default D-Bus timeout
+  fires before a first Wi-Fi fix is computed.
+"""
+import datetime
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CONFIG = "/etc/traccar-client.conf"
+STATE_LOG = os.path.expanduser("~/.local/state/traccar-client/traccar-client.log")
+
+
+def log(msg):
+    line = f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {msg}"
+    print(line, flush=True)
+    for path in ("/var/log/traccar-client.log", STATE_LOG):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+            break
+        except OSError:
+            continue
+
+
+def load_config():
+    cfg = {}
+    with open(CONFIG, encoding="utf-8") as fh:
+        for raw in fh:
+            raw = raw.strip()
+            if not raw or raw.startswith("#") or "=" not in raw:
+                continue
+            key, value = raw.split("=", 1)
+            cfg[key.strip()] = value.strip()
+    url = cfg.get("TRACCAR_URL", "").rstrip("/")
+    device_id = cfg.get("TRACCAR_DEVICE_ID", "")
+    if not url or not device_id:
+        raise ValueError(f"TRACCAR_URL and TRACCAR_DEVICE_ID must be set in {CONFIG}")
+    return url, device_id
+
+
+def get_fix(timeout_s=120):
+    """Return (lat, lon, accuracy_m, description) from GeoClue2.
+
+    Polls the client's Location property until a non-fallback fix appears
+    or the timeout expires. Raises RuntimeError with the last seen
+    (fallback) location as evidence if no real fix arrives.
+    """
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    dest = "org.freedesktop.GeoClue2"
+    conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(path, iface, method, params, timeout_ms=120000):
+        return conn.call_sync(
+            dest, path, iface, method, params, None,
+            Gio.DBusCallFlags.NONE, timeout_ms, None,
+        )
+
+    def get_prop(path, iface, prop):
+        variant = call(
+            path, "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (iface, prop)), 30000,
+        )
+        return variant.unpack()[0]
+
+    def set_prop(path, iface, prop, value):
+        call(
+            path, "org.freedesktop.DBus.Properties", "Set",
+            GLib.Variant("(ssv)", (iface, prop, value)), 30000,
+        )
+
+    client_path = call(
+        "/org/freedesktop/GeoClue2/Manager",
+        "org.freedesktop.GeoClue2.Manager", "GetClient",
+        GLib.Variant("()", ()),
+    ).unpack()[0]
+    client_iface = "org.freedesktop.GeoClue2.Client"
+    set_prop(client_path, client_iface, "DesktopId", GLib.Variant("s", "traccar-client"))
+    # AccuracyLevel.EXACT = 8
+    set_prop(client_path, client_iface, "RequestedAccuracyLevel", GLib.Variant("u", 8))
+    set_prop(client_path, client_iface, "DistanceThreshold", GLib.Variant("u", 0))
+    set_prop(client_path, client_iface, "TimeThreshold", GLib.Variant("u", 0))
+    call(client_path, client_iface, "Start", GLib.Variant("()", ()))
+    try:
+        deadline = time.time() + timeout_s
+        last_seen = None
+        while time.time() < deadline:
+            location_path = get_prop(client_path, client_iface, "Location")
+            if location_path and location_path != "/":
+                loc_iface = "org.freedesktop.GeoClue2.Location"
+                lat = get_prop(location_path, loc_iface, "Latitude")
+                lon = get_prop(location_path, loc_iface, "Longitude")
+                acc = get_prop(location_path, loc_iface, "Accuracy")
+                desc = get_prop(location_path, loc_iface, "Description") or ""
+                last_seen = (lat, lon, acc, desc)
+                if lat and lon and not (lat == 0 and lon == 0):
+                    if "fallback" not in desc.lower():
+                        return float(lat), float(lon), float(acc or 0), desc
+            time.sleep(5)
+        raise RuntimeError(
+            f"no non-fallback GeoClue fix within {timeout_s}s; last seen: {last_seen}"
+        )
+    finally:
+        try:
+            call(client_path, client_iface, "Stop", GLib.Variant("()", ()), 10000)
+        except Exception:  # noqa: BLE001 - best effort cleanup
+            pass
+
+
+def main():
+    try:
+        url, device_id = load_config()
+    except Exception as exc:  # noqa: BLE001
+        log(f"CONFIG_ERROR {exc}")
+        return 2
+    try:
+        lat, lon, acc, desc = get_fix()
+    except Exception as exc:  # noqa: BLE001
+        log(f"NO_FIX device={device_id} error={type(exc).__name__}: {exc}")
+        return 3
+    ts = int(time.time())
+    params = {
+        "id": device_id,
+        "lat": f"{lat:.7f}",
+        "lon": f"{lon:.7f}",
+        "timestamp": str(ts),
+        "accuracy": f"{acc:.1f}",
+        "speed": "0",
+    }
+    full_url = url + "/?" + urllib.parse.urlencode(params)
+    try:
+        req = urllib.request.Request(full_url, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            code = resp.status
+            body = resp.read().decode(errors="replace")[:200]
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        body = exc.read().decode(errors="replace")[:200]
+    except Exception as exc:  # noqa: BLE001
+        log(f"POST_ERROR device={device_id} lat={lat:.7f} lon={lon:.7f} accuracy={acc:.1f} error={exc}")
+        return 4
+    log(
+        f"POST device={device_id} lat={lat:.7f} lon={lon:.7f} accuracy={acc:.1f} "
+        f"source={desc!r} timestamp={ts} http={code} body={body!r}"
+    )
+    return 0 if code == 200 else 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())
