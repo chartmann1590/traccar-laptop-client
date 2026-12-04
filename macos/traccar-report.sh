@@ -53,7 +53,7 @@ ACC="${ACC%%.*}"
 [ -z "$ACC" ] && ACC=0
 TS="$(date +%s)"
 
-HTTP="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -G "$TRACCAR_URL/" \
+HTTP="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -A 'traccar-laptop-client/2.0' -X POST "$TRACCAR_URL/" \
     --data-urlencode "id=$TRACCAR_DEVICE_ID" \
     --data-urlencode "lat=$LAT" \
     --data-urlencode "lon=$LON" \

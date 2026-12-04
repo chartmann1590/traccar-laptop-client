@@ -1,3 +1,7 @@
 # Copy to /etc/traccar-client.conf and fill in your own values.
 TRACCAR_URL=https://traccar.example.com
 TRACCAR_DEVICE_ID=your-device-id
+# Optional: accept GeoClue IP-fallback fixes (posted with accuracy
+# forced to at least 25000 m). Leave at 0 unless you understand that an
+# IP fix reflects your public egress (wrong behind a VPN), not the laptop.
+#TRACCAR_ALLOW_IP_FALLBACK=0

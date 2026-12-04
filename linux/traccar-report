@@ -4,24 +4,33 @@
 Reads config from /etc/traccar-client.conf (KEY=VALUE):
   TRACCAR_URL=https://traccar.example.com
   TRACCAR_DEVICE_ID=your-device-id
+  # Optional:
+  TRACCAR_ALLOW_IP_FALLBACK=0   # 1 = accept GeoClue IP fallback, posted
+                                # with accuracy forced to >=25000 m
 
-Gets a real fix from GeoClue2 over the system D-Bus (org.freedesktop.GeoClue2)
-and POSTs it in OsmAnd format to the configured Traccar server.
+Location sources, in order:
+1. Apple WLOC (primary): scan nearby Wi-Fi BSSIDs with nmcli, query the
+   public Apple WLOC endpoint (https://gs-loc.apple.com/clls/wloc, the
+   ARPC/protobuf service used by Apple devices and open-source wloc
+   tools) for the known locations of those exact BSSIDs, and compute a
+   signal-weighted centroid of the returned AP locations. This is a
+   genuine Wi-Fi fix: it depends only on the BSSIDs heard locally, never
+   on the machine's public IP address, so a VPN egress cannot move it.
+2. GeoClue2 (fallback): a non-IP-fallback GeoClue fix, as before.
 
-Notes on correctness:
-- The client must run as the desktop user (see the systemd unit): GeoClue2
-  authorizes clients through the agent registered for that user's session;
-  the same calls from root hang waiting for an agent that never registers.
-- GeoClue2 can return an "ipf fallback" location, which is IP geolocation
-  of the machine's public egress address (wrong by continents when a VPN
-  is in use). Such fixes are REJECTED here: they are logged as evidence
-  and the run exits non-zero. No location is ever fabricated.
-- Raw D-Bus calls are used (with generous timeouts) instead of
-  libgeoclue's synchronous helpers, whose 25-second default D-Bus timeout
-  fires before a first Wi-Fi fix is computed.
+Correctness rules:
+- GeoClue "fallback" (IP geolocation of the public egress address, wrong
+  by continents behind a VPN) is REJECTED unless TRACCAR_ALLOW_IP_FALLBACK=1,
+  in which case it is posted with accuracy >= 25000 m (its true scale).
+- WLOC results are used only for BSSIDs actually scanned locally, and
+  outliers >1 km from the median returned location are discarded.
+- No location is ever fabricated; failures are logged and exit non-zero.
 """
 import datetime
+import math
 import os
+import re
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -29,6 +38,7 @@ import urllib.request
 
 CONFIG = "/etc/traccar-client.conf"
 STATE_LOG = os.path.expanduser("~/.local/state/traccar-client/traccar-client.log")
+WLOC_URL = "https://gs-loc.apple.com/clls/wloc"
 
 
 def log(msg):
@@ -57,15 +67,220 @@ def load_config():
     device_id = cfg.get("TRACCAR_DEVICE_ID", "")
     if not url or not device_id:
         raise ValueError(f"TRACCAR_URL and TRACCAR_DEVICE_ID must be set in {CONFIG}")
-    return url, device_id
+    allow_ip = cfg.get("TRACCAR_ALLOW_IP_FALLBACK", "0") == "1"
+    return url, device_id, allow_ip
 
 
-def get_fix(timeout_s=120):
+# ---------- Wi-Fi scan ----------
+
+BSSID_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
+
+
+def scan_bssids(limit=12):
+    """Return [(bssid_lower, signal_percent)] strongest first, via nmcli."""
+    try:
+        subprocess.run(["nmcli", "dev", "wifi", "rescan"],
+                       capture_output=True, timeout=30)
+    except Exception:
+        pass  # a cached scan is still usable
+    best = {}
+    # A list issued while a rescan is in flight can come back nearly
+    # empty; retry a few times and keep the fullest scan seen.
+    for _attempt in range(3):
+        out = subprocess.run(
+            ["nmcli", "-t", "-f", "BSSID,SIGNAL", "dev", "wifi", "list"],
+            capture_output=True, text=True, timeout=60,
+        ).stdout
+        cur = _parse_scan(out)
+        if len(cur) > len(best):
+            best = cur
+        if len(best) >= 5:
+            break
+        time.sleep(4)
+    aps = sorted(best.items(), key=lambda kv: -kv[1])
+    return aps[:limit]
+
+
+def _parse_scan(out):
+    best = {}
+    for line in out.splitlines():
+        # nmcli -t escapes ':' inside fields as '\:'
+        parts = line.replace("\\:", "\x00").split(":")
+        if len(parts) < 2:
+            continue
+        bssid = parts[0].replace("\x00", ":").strip().lower()
+        if not BSSID_RE.match(bssid) or bssid == "00:00:00:00:00:00":
+            continue
+        try:
+            sig = int(parts[1])
+        except ValueError:
+            sig = 0
+        if bssid not in best or sig > best[bssid]:
+            best[bssid] = sig
+    return best
+
+
+# ---------- Apple WLOC (pure-python protobuf) ----------
+
+def _varint(n):
+    n &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _f_var(num, val):
+    return _varint((num << 3) | 0) + _varint(val)
+
+
+def _f_len(num, data):
+    if isinstance(data, str):
+        data = data.encode()
+    return _varint((num << 3) | 2) + _varint(len(data)) + data
+
+
+def _read_varint(buf, i):
+    shift = 0
+    result = 0
+    while True:
+        b = buf[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, i
+        shift += 7
+
+
+def _parse_fields(buf):
+    i = 0
+    fields = []
+    while i < len(buf):
+        key, i = _read_varint(buf, i)
+        num, wt = key >> 3, key & 7
+        if wt == 0:
+            v, i = _read_varint(buf, i)
+            fields.append((num, wt, v))
+        elif wt == 2:
+            ln, i = _read_varint(buf, i)
+            fields.append((num, wt, buf[i:i + ln]))
+            i += ln
+        elif wt == 5:
+            fields.append((num, wt, buf[i:i + 4])); i += 4
+        elif wt == 1:
+            fields.append((num, wt, buf[i:i + 8])); i += 8
+        else:
+            break
+    return fields
+
+
+def _signed(v):
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
+def wloc_query(bssids):
+    """Return {bssid: (lat, lon, horizontal_accuracy_m)} from Apple WLOC.
+
+    AppleWLoc protobuf (pb/BSSIDApple.proto): wifi_devices=2 (WifiDevice
+    {bssid=1, location=2}), num_cell_results=3, num_wifi_results=4;
+    Location{latitude=1, longitude=2, horizontal_accuracy=3} as int64
+    degrees * 1e8. Wrapped in the classic ARPC header used by locationd.
+    """
+    payload = b""
+    for b in bssids:
+        payload += _f_len(2, _f_len(1, b))
+    payload += _f_var(3, 0)   # no cell results
+    payload += _f_var(4, 0)   # 0 = return nearby results too
+    header = (b"\x00\x01\x00\x05en_US\x00\x13com.apple.locationd"
+              b"\x00\x0a8.1.12B411\x00\x00\x00\x01"
+              + len(payload).to_bytes(4, "big"))
+    req = urllib.request.Request(
+        WLOC_URL, data=header + payload, method="POST",
+        headers={"User-Agent": "locationd/1753.17 CFNetwork/889.9 Darwin/17.2.0",
+                 "Content-Type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        body = resp.read()
+    results = {}
+    for num, wt, val in _parse_fields(body[10:]):
+        if num != 2 or wt != 2:
+            continue
+        bssid = None
+        loc = None
+        for n2, w2, v2 in _parse_fields(val):
+            if n2 == 1 and w2 == 2:
+                bssid = v2.decode(errors="replace").lower()
+                # Apple returns BSSIDs without zero-padding on some octets
+                bssid = ":".join(o.zfill(2) for o in bssid.split(":"))
+            elif n2 == 2 and w2 == 2:
+                lat = lon = acc = None
+                for n3, w3, v3 in _parse_fields(v2):
+                    if w3 != 0:
+                        continue
+                    if n3 == 1:
+                        lat = _signed(v3) * 1e-8
+                    elif n3 == 2:
+                        lon = _signed(v3) * 1e-8
+                    elif n3 == 3:
+                        acc = _signed(v3)
+                if lat is not None and lon is not None and not (lat == -180 and lon == -180):
+                    loc = (lat, lon, acc)
+        if bssid and loc:
+            results[bssid] = loc
+    return results
+
+
+def get_fix_wloc():
+    """Return (lat, lon, accuracy_m, description) from scan + Apple WLOC."""
+    aps = scan_bssids()
+    if not aps:
+        raise RuntimeError("nmcli scan returned no BSSIDs")
+    signals = dict(aps)
+    found = wloc_query([b for b, _ in aps])
+    hits = [(b, found[b], signals[b]) for b, _ in aps if b in found]
+    if not hits:
+        raise RuntimeError(
+            f"WLOC returned no locations for {len(aps)} scanned BSSIDs")
+    # Outlier rejection around the median of returned locations.
+    lats = sorted(h[1][0] for h in hits)
+    lons = sorted(h[1][1] for h in hits)
+    mlat, mlon = lats[len(lats) // 2], lons[len(lons) // 2]
+    kept = []
+    for b, (lat, lon, acc), sig in hits:
+        d = math.hypot((lat - mlat) * 111320.0,
+                       (lon - mlon) * 111320.0 * math.cos(math.radians(mlat)))
+        if d <= 1000.0:
+            kept.append((b, lat, lon, acc, sig, d))
+    if not kept:
+        raise RuntimeError("all WLOC results were >1km outliers")
+    tw = wlat = wlon = wacc = 0.0
+    for b, lat, lon, acc, sig, d in kept:
+        a = float(acc) if acc and acc > 0 else 100.0
+        w = (max(sig, 5) / 100.0) ** 2 / max(a, 20.0)
+        tw += w
+        wlat += lat * w
+        wlon += lon * w
+        wacc += a * w
+    lat, lon = wlat / tw, wlon / tw
+    spread = max(math.hypot((k[1] - lat) * 111320.0,
+                            (k[2] - lon) * 111320.0 * math.cos(math.radians(lat)))
+                 for k in kept) if len(kept) > 1 else 0.0
+    accuracy = max(25.0, min(500.0, wacc / tw + min(spread, 200.0) / 2.0))
+    desc = f"apple-wloc wifi aps={len(kept)}/{len(aps)}"
+    return lat, lon, accuracy, desc
+
+
+# ---------- GeoClue2 fallback ----------
+
+def get_fix_geoclue(timeout_s=90, allow_ip=False):
     """Return (lat, lon, accuracy_m, description) from GeoClue2.
 
-    Polls the client's Location property until a non-fallback fix appears
-    or the timeout expires. Raises RuntimeError with the last seen
-    (fallback) location as evidence if no real fix arrives.
+    Polls until a non-fallback fix appears; an IP-fallback fix is only
+    returned when allow_ip is set (accuracy forced to >=25000 m).
     """
     import gi
 
@@ -101,7 +316,6 @@ def get_fix(timeout_s=120):
     ).unpack()[0]
     client_iface = "org.freedesktop.GeoClue2.Client"
     set_prop(client_path, client_iface, "DesktopId", GLib.Variant("s", "traccar-client"))
-    # AccuracyLevel.EXACT = 8
     set_prop(client_path, client_iface, "RequestedAccuracyLevel", GLib.Variant("u", 8))
     set_prop(client_path, client_iface, "DistanceThreshold", GLib.Variant("u", 0))
     set_prop(client_path, client_iface, "TimeThreshold", GLib.Variant("u", 0))
@@ -121,28 +335,40 @@ def get_fix(timeout_s=120):
                 if lat and lon and not (lat == 0 and lon == 0):
                     if "fallback" not in desc.lower():
                         return float(lat), float(lon), float(acc or 0), desc
+                    if allow_ip:
+                        return float(lat), float(lon), max(float(acc or 0), 25000.0), desc + " (ip-fallback accepted by config)"
             time.sleep(5)
         raise RuntimeError(
-            f"no non-fallback GeoClue fix within {timeout_s}s; last seen: {last_seen}"
+            f"no acceptable GeoClue fix within {timeout_s}s; last seen: {last_seen}"
         )
     finally:
         try:
             call(client_path, client_iface, "Stop", GLib.Variant("()", ()), 10000)
-        except Exception:  # noqa: BLE001 - best effort cleanup
+        except Exception:
             pass
 
 
 def main():
     try:
-        url, device_id = load_config()
-    except Exception as exc:  # noqa: BLE001
+        url, device_id, allow_ip = load_config()
+    except Exception as exc:
         log(f"CONFIG_ERROR {exc}")
         return 2
+    fix = None
+    errors = []
     try:
-        lat, lon, acc, desc = get_fix()
-    except Exception as exc:  # noqa: BLE001
-        log(f"NO_FIX device={device_id} error={type(exc).__name__}: {exc}")
+        fix = get_fix_wloc()
+    except Exception as exc:
+        errors.append(f"wloc: {type(exc).__name__}: {exc}")
+    if fix is None:
+        try:
+            fix = get_fix_geoclue(allow_ip=allow_ip)
+        except Exception as exc:
+            errors.append(f"geoclue: {type(exc).__name__}: {exc}")
+    if fix is None:
+        log(f"NO_FIX device={device_id} error={' | '.join(errors)}")
         return 3
+    lat, lon, acc, desc = fix
     ts = int(time.time())
     params = {
         "id": device_id,
@@ -154,14 +380,17 @@ def main():
     }
     full_url = url + "/?" + urllib.parse.urlencode(params)
     try:
-        req = urllib.request.Request(full_url, data=b"", method="POST")
+        # A non-default User-Agent is required: Cloudflare in front of
+        # some servers bans the stock Python-urllib signature (error 1010).
+        req = urllib.request.Request(full_url, data=b"", method="POST",
+                                     headers={"User-Agent": "traccar-laptop-client/2.0"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             code = resp.status
             body = resp.read().decode(errors="replace")[:200]
     except urllib.error.HTTPError as exc:
         code = exc.code
         body = exc.read().decode(errors="replace")[:200]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log(f"POST_ERROR device={device_id} lat={lat:.7f} lon={lon:.7f} accuracy={acc:.1f} error={exc}")
         return 4
     log(
