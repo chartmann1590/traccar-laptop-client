@@ -1,11 +1,18 @@
-# Traccar macOS client configuration.
-# Copy to traccar-client.conf (same directory as traccar-report.sh)
-# and fill in your own values.
+# Traccar macOS GUI client configuration.
+# Copy to ~/Library/TraccarClient/traccar-client.conf and fill in
+# your own values. The GUI app reads and writes this same file.
 #
 # TRACCAR_URL: base URL of your Traccar server. OsmAnd-protocol
 # reports are POSTed to this URL (Traccar's web server proxies them
 # to the OsmAnd handler, port 5055, by default).
 # TRACCAR_DEVICE_ID: the uniqueId of this device in Traccar.
+# TRACCAR_INTERVAL: seconds between reports (default 300).
+# TRACCAR_ENABLED: 1 = tracking on at launch (default 1).
+# TRACCAR_START_MINIMIZED: 1 = start menu-bar-only, no window
+# (default 1; the autostart LaunchAgent also sets it).
 
 TRACCAR_URL=https://traccar.example.com
 TRACCAR_DEVICE_ID=your-device-id
+TRACCAR_INTERVAL=300
+TRACCAR_ENABLED=1
+TRACCAR_START_MINIMIZED=1

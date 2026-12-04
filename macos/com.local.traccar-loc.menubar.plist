@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for the Traccar menu-bar status item (TraccarLocMenu.app,
+  built from traccar-menu.swift). Loads at login and stays resident
+  (KeepAlive). It is a STATUS INDICATOR ONLY: reporting remains the job
+  of the separate com.traccar.macos-client LaunchAgent (300 s), so
+  there is exactly one reporter on the machine.
+
+  Replace __INSTALL_DIR__-style paths if your TraccarLocMenu.app lives
+  somewhere other than ~/Applications, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.traccar-loc.menubar.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.traccar-loc.menubar</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/Applications/TraccarLocMenu.app/Contents/MacOS/TraccarLocMenu</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/TraccarClient/menubar.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/TraccarClient/menubar.err.log</string>
+</dict>
+</plist>

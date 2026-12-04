@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Traccar Client
+Comment=Location reporter with settings window and tray indicator; starts minimised to the tray, tracking on
+Exec=/usr/bin/python3 /usr/local/bin/traccar-gui.py --minimized
+Icon=network-transmit-receive
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true

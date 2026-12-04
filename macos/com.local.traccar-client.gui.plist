@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for the Traccar Client GUI app (TraccarClientGUI.app).
+  This is the reporter of record: the GUI owns the reporting timer.
+  It replaces BOTH the old reporter agent (com.traccar.macos-client)
+  and the old status-only menu-bar agent
+  (com.local.traccar-loc.menubar) — retire those only after the GUI
+  reporter has been verified posting.
+
+  Replace __HOME__ with the user's home directory, then:
+    cp com.local.traccar-client.gui.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.traccar-client.gui.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.traccar-client.gui</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/Applications/TraccarClientGUI.app/Contents/MacOS/TraccarClientGUI</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- Always start minimized: menu-bar icon only, no window at
+             login. The window opens only via the menu-bar item's
+             "Open Settings…" or the .show-window trigger file. -->
+        <key>TRACCAR_START_MINIMIZED</key>
+        <string>1</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/TraccarClient/gui.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/TraccarClient/gui.err.log</string>
+</dict>
+</plist>
