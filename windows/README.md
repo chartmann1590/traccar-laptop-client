@@ -1,11 +1,18 @@
-# Traccar reporter — Windows
+# Traccar Client — Windows (GUI app)
 
-Traccar has no official desktop client. This package fills the gap with a
-**tray client**: a notification-area host that asks Windows Location
-Services for the current position every 5 minutes and POSTs it to a
-Traccar server in OsmAnd format.
+Traccar has no official desktop client. This package is a **real GUI
+application** (Windows Forms, PowerShell): a window with editable
+Server URL / Device ID / reporting interval, a Start/Pause tracking
+toggle, live status (running state, last successful post, last
+coordinates/accuracy, last error) and a scrolling log. The GUI app
+**is** the reporter — it runs the Geolocation → OsmAnd POST loop itself
+on its own timer. There is no separate background command-line reporter.
 
-Laptops/desktops usually have no GPS, so the position comes from Wi-Fi
+A notification-area icon reflects the running status; double-clicking it
+(or **Open** in its menu) shows the window, and its menu offers
+Open / Pause / Quit. Closing the window minimizes to the tray.
+
+Desktops/laptops usually have no GPS, so the position comes from Wi-Fi
 positioning — expect building-level accuracy at best, and check the
 reported `accuracy` value rather than assuming a precise fix.
 
@@ -13,20 +20,18 @@ reported `accuracy` value rather than assuming a precise fix.
 
 | File | Purpose |
 |---|---|
-| `traccar-tray.ps1` | The tray client — the single reporter path. Tray icon with tooltip/menu showing the last successful post time, Pause / Report now / Exit, reporter loop every ~5 min, logs to `traccar-tray.log`. Refuses to start a second instance (mutex). |
-| `traccar-report.ps1` | Standalone one-shot reporter (same Geolocation → OsmAnd POST logic) for manual testing only. Do not schedule it alongside the tray client. |
-| `traccar-client.conf.example` | Config template — copy to `traccar-client.conf` and fill in your server URL + device id. |
-| `install.ps1` | One-step install: writes the config, removes any legacy "Traccar Reporter" task, registers the "Traccar Tray Client" Scheduled Task at logon, starts the tray. |
-| `uninstall.ps1` | Removes the tray task (and any legacy reporter task) and stops the tray process. |
-| `traccar-report-task.xml` | Legacy Scheduled Task XML template for the one-shot reporter (alternative to `install.ps1` for the tray). |
+| `traccar-gui.ps1` | The GUI application and its internal reporting engine. Single-instance (mutex). Logs to `traccar-client.log`. |
+| `traccar-client.conf.example` | Config template — copy to `traccar-client.conf`. The app reads/writes this same file from its window (Save button). |
+| `install.ps1` | One-step install: writes the config, removes any legacy reporter tasks, registers the single "Traccar Client" logon task (GUI minimized to tray, tracking ON), creates a Desktop shortcut, starts the app. |
+| `uninstall.ps1` | Removes the autostart task (and any legacy reporter tasks), the shortcut, and stops the app. |
 
 ## Install
 
 1. In Traccar, create a device and note its **uniqueId**.
 2. On the Windows machine, turn on location for desktop apps:
    **Settings → Privacy & security → Location** — *Location services* ON and
-   *Allow desktop apps to access your location* ON. Without this the
-   reporter logs `LOCATION_ACCESS_DENIED`.
+   *Allow desktop apps to access your location* ON. Without this the app
+   logs a location-access-denied error in its status pane.
 3. From an elevated PowerShell in this folder:
 
    ```powershell
@@ -34,25 +39,29 @@ reported `accuracy` value rather than assuming a precise fix.
        -ServerUrl 'https://traccar.example.com' -DeviceId 'your-device-id'
    ```
 
-4. Confirm the tray icon appears (tooltip shows the last post time) and
-   the device shows a fresh position in the Traccar web UI.
+4. Open the app from the tray icon or the Desktop shortcut and confirm
+   the status pane shows a successful post; check the device in Traccar.
 
 ## Configuration
 
-First match wins per setting: environment variables `TRACCAR_URL` /
-`TRACCAR_DEVICE_ID`, then `traccar-client.conf` next to the script.
+`traccar-client.conf` next to the script, `KEY=VALUE` lines:
+`TRACCAR_URL`, `TRACCAR_DEVICE_ID`, `TRACCAR_INTERVAL_SECONDS`.
+Environment variables of the same names override the file at startup.
 Real values belong only in the local `traccar-client.conf` on the target
 machine — never commit them.
 
 ## Notes
 
+- **Exactly one autostart entry:** the "Traccar Client" logon task,
+  launching the GUI app only (with `-Minimized`). `install.ps1` removes
+  the legacy "Traccar Reporter" / "Traccar Tray Client" tasks if present.
 - The task runs as the interactive user (not SYSTEM) so the per-user
-  Location consent applies, and the tray icon lives in that session.
-- Exactly one reporter path: the tray host. `install.ps1` removes the
-  legacy per-run "Traccar Reporter" task if one exists.
+  Location consent applies and the tray icon lives in that session.
 - **PowerShell 5.1 quirk:** these scripts deliberately omit
   `[CmdletBinding()]`. With it, `$PSScriptRoot` used in `param()` defaults
   is unavailable when the script is run via `powershell -File` from Task
   Scheduler, and the process exits with code 1 before any code runs
   (verified empirically; the same script works when invoked nested).
-- Every report appends one line to `traccar-tray.log` next to the script.
+- The posted timestamp comes from `DateTimeOffset.ToUnixTimeSeconds()`;
+  deriving it from wall-clock local time shifts fixes by the UTC offset
+  (verified live).

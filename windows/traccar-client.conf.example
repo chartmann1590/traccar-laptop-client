@@ -7,3 +7,10 @@ TRACCAR_URL=https://traccar.example.com
 #
 # The uniqueId of this device exactly as created in Traccar (Devices > Add).
 TRACCAR_DEVICE_ID=your-device-id
+#
+# Reporting interval in seconds for the GUI app's internal timer.
+TRACCAR_INTERVAL_SECONDS=300
+#
+# Start minimized to the system tray (1 = yes, the default). The window
+# appears only when opened from the tray icon (or via a -Show launch).
+TRACCAR_START_MINIMIZED=1
