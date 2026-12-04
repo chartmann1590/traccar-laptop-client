@@ -26,7 +26,9 @@
   The machine needs a location source (Wi-Fi positioning is typical on
   laptops without GPS); accuracy will reflect whatever Windows reports.
 #>
-[CmdletBinding()]
+# NOTE: no [CmdletBinding()] here -- on Windows PowerShell 5.1 an advanced
+# script's param defaults cannot use $PSScriptRoot when run via -File from
+# Task Scheduler (the process exits with code 1 before any code runs).
 param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'traccar-client.conf'),
     [string]$LogPath    = (Join-Path $PSScriptRoot 'traccar-report.log')
@@ -118,7 +120,10 @@ try {
     $lat      = $point.Latitude
     $lon      = $point.Longitude
     $accuracy = $position.Coordinate.Accuracy   # metres, may be $null
-    $epoch    = [int][double]::Parse((Get-Date -Date $position.Coordinate.Timestamp.DateTime -UFormat %s))
+    # Coordinate.Timestamp is a DateTimeOffset; use its own Unix conversion.
+    # (Feeding .DateTime wall time to Get-Date -UFormat %s shifts the fix
+    # by the local UTC offset -- verified live: deviceTime was 5h behind.)
+    $epoch    = $position.Coordinate.Timestamp.ToUnixTimeSeconds()
 
     # --- POST to Traccar (OsmAnd format) ----------------------------------
     $query = 'id={0}&lat={1}&lon={2}&timestamp={3}' -f `

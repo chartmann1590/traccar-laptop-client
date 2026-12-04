@@ -1,18 +1,20 @@
 <#
 .SYNOPSIS
-  One-step installer for the Windows Traccar reporter.
+  One-step installer for the Windows Traccar tray client.
 
 .DESCRIPTION
   Run from an elevated PowerShell prompt in the folder containing
-  traccar-report.ps1:
+  traccar-tray.ps1:
 
       powershell -ExecutionPolicy Bypass -File .\install.ps1 `
           -ServerUrl 'https://traccar.example.com' -DeviceId 'your-device-id'
 
-  It writes traccar-client.conf next to the reporter, registers the
-  "Traccar Reporter" Scheduled Task (at logon + every 5 minutes, running as
-  the current user so Windows Location consent applies), and runs the
-  reporter once immediately so you can confirm it works.
+  It writes traccar-client.conf next to the tray script, removes any old
+  "Traccar Reporter" scheduled task (so there is exactly ONE reporter
+  path), registers the "Traccar Tray Client" Scheduled Task at logon
+  (running as the current interactive user so Windows Location consent
+  applies), and starts the tray client now. The tray host itself runs
+  the reporter loop every 5 minutes.
 
   Location prerequisite (one-time, in the Windows UI):
   Settings > Privacy & security > Location -- "Location services" ON and
@@ -22,39 +24,35 @@
 param(
     [Parameter(Mandatory = $true)][string]$ServerUrl,
     [Parameter(Mandatory = $true)][string]$DeviceId,
-    [string]$TaskName = 'Traccar Reporter',
-    [int]$IntervalMinutes = 5
+    [string]$TaskName = 'Traccar Tray Client',
+    [int]$IntervalSeconds = 300
 )
 
 $ErrorActionPreference = 'Stop'
-$here     = $PSScriptRoot
-$reporter = Join-Path $here 'traccar-report.ps1'
-if (-not (Test-Path -LiteralPath $reporter)) { throw "traccar-report.ps1 not found in $here" }
+$here = $PSScriptRoot
+$tray = Join-Path $here 'traccar-tray.ps1'
+if (-not (Test-Path -LiteralPath $tray)) { throw "traccar-tray.ps1 not found in $here" }
 
-# 1. Config (real values live only in this local file, never in the package).
 @"
 TRACCAR_URL=$($ServerUrl.TrimEnd('/'))
 TRACCAR_DEVICE_ID=$DeviceId
 "@ | Set-Content -LiteralPath (Join-Path $here 'traccar-client.conf') -Encoding ASCII
 Write-Host 'Wrote traccar-client.conf'
 
-# 2. Scheduled Task: logon trigger + 5-minute repetition, current user.
+# Exactly one reporter path: drop the legacy per-run reporter task.
+Unregister-ScheduledTask -TaskName 'Traccar Reporter' -Confirm:$false -ErrorAction SilentlyContinue
+
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$reporter`""
-$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$repeatTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
-    -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
+    -Argument "-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$tray`" -IntervalSeconds $IntervalSeconds"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0) `
+    -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
-Register-ScheduledTask -TaskName $TaskName -Action $action `
-    -Trigger @($logonTrigger, $repeatTrigger) -Settings $settings `
-    -Principal $principal -Force | Out-Null
-Write-Host "Registered Scheduled Task '$TaskName' (at logon + every $IntervalMinutes min)"
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+    -Settings $settings -Principal $principal -Force | Out-Null
+Write-Host "Registered Scheduled Task '$TaskName' (at logon, tray loop every $IntervalSeconds s)"
 
-# 3. Run once now and report the result.
-Write-Host 'Running reporter once...'
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $reporter
-Write-Host "First run exit code: $LASTEXITCODE (0=reported, 2=location permission, see traccar-report.log)"
-Write-Host 'Then confirm the device shows a fresh position in the Traccar web UI.'
+Start-ScheduledTask -TaskName $TaskName
+Write-Host 'Started tray client via the task. Confirm the tray icon tooltip shows a last-post time, then check Traccar.'
